@@ -44,9 +44,78 @@
 ;   22-Oct-2026 GN: Normalize fit, data, and error cubes to [Freq, Pol, Time] before reading the axis lengths, so a saved list and a live handoff use the same layout.
 ;   28-Oct-2026 GN: Adopted the plot color and symbol defaults from a diverging copy: histogram halo, parameter-map contour and ROI, spectrum line weight, and time-profile symbol size.
 ;   28-Oct-2026 GN: Stop opening a cube when frequency, polarization, and time cannot be arranged.
+;   28-Dec-2026 GN: Show the opened file name, add histogram median and X-range control, remember manual axes, add spatial profiles, and switch the default color table to viridis.
 ;-
 
 forward_function gsfit_log2map, gsfit_log2list
+
+function gsfitview_autorange,values,log=log,margin=margin
+  default,margin,0.05
+  v=values[where(finite(values),count)]
+  if count eq 0 then return,keyword_set(log)?[1d-3,1d0]:[0d0,1d0]
+  if keyword_set(log) then begin
+    v=v[where(v gt 0,count)]
+    if count eq 0 then return,[1d-3,1d0]
+    r=minmax(alog10(v))
+    d=(r[1]-r[0])*margin
+    if d eq 0 then d=margin
+    return,10^(r+[-d,d])
+  endif
+  r=minmax(v)
+  d=(r[1]-r[0])*margin
+  if d eq 0 then d=(abs(r[0])*margin)>1d-6
+  return,r+[-d,d]
+end
+
+function gsfitview_anytim_xrange,pxrange,time
+  tr=minmax(anytim(time))
+  if n_elements(pxrange) ge 2 then begin
+    if max(pxrange,/nan) gt 1d7 then tr=pxrange
+  endif
+  return,tr
+end
+
+function gsfitview_utplot_xrange,pxrange
+  return,anytim(pxrange,/ccsds)
+end
+
+pro gsfitview_set_title,state,file
+  title='GSFITVIEW'
+  if n_elements(file) gt 0 then if file ne '' then title='GSFITVIEW ['+file+']' else title='GSFITVIEW [memory]'
+  widget_control,state.wbase,base_set_title=title
+end
+
+pro gsfitview_save_axes,state
+  if ~ptr_valid(state.pspec_xrange) then return
+  pidx=widget_info(state.wparmlist,/droplist_select)
+  widget_control,state.wSpectralPlotOptions,get_value=objSpectralPlotOptions
+  objSpectralPlotOptions->GetProperty,range=range,xrange=pxrange,yrange=pyrange
+  if strupcase(range) eq 'MANUAL' and n_elements(pxrange) ge 2 and n_elements(pyrange) ge 2 then begin
+    (*state.pspec_manual)[pidx]=1b
+    (*state.pspec_xrange)[*,pidx]=pxrange
+    (*state.pspec_yrange)[*,pidx]=pyrange
+  endif else (*state.pspec_manual)[pidx]=0b
+  widget_control,state.wTimeProfileOptions,get_value=objTimePlotOptions
+  objTimePlotOptions->GetProperty,range=range,xrange=pxrange,yrange=pyrange
+  if strupcase(range) eq 'MANUAL' and n_elements(pxrange) ge 2 and n_elements(pyrange) ge 2 then begin
+    (*state.ptime_manual)[pidx]=1b
+    (*state.ptime_xrange)[*,pidx]=pxrange
+    (*state.ptime_yrange)[*,pidx]=pyrange
+  endif else (*state.ptime_manual)[pidx]=0b
+end
+
+pro gsfitview_restore_axes,state
+  if ~ptr_valid(state.pspec_xrange) then return
+  pidx=widget_info(state.wparmlist,/droplist_select)
+  widget_control,state.wSpectralPlotOptions,get_value=objSpectralPlotOptions
+  if (*state.pspec_manual)[pidx] then begin
+    objSpectralPlotOptions->SetProperty,range='Manual',xrange=(*state.pspec_xrange)[*,pidx],yrange=(*state.pspec_yrange)[*,pidx]
+  endif else objSpectralPlotOptions->SetProperty,range='Auto'
+  widget_control,state.wTimeProfileOptions,get_value=objTimePlotOptions
+  if (*state.ptime_manual)[pidx] then begin
+    objTimePlotOptions->SetProperty,range='Manual',xrange=(*state.ptime_xrange)[*,pidx],yrange=(*state.ptime_yrange)[*,pidx]
+  endif else objTimePlotOptions->SetProperty,range='Auto'
+end
 
 pro gsfitview_event,event
   widget_control,widget_info(event.top,Find_By_Uname='STATEBASE'),get_uvalue=state
@@ -55,7 +124,7 @@ pro gsfitview_event,event
     'WIDGET_KILL_REQUEST':BEGIN
                               answer=dialog_message(/question,'Do you want to quit GSFITVIEW?')
                               if strupcase(answer) eq 'YES' then begin
-                                ptr_free,state.pmaps
+                                ptr_free,state.pmaps,state.pspec_manual,state.pspec_xrange,state.pspec_yrange,state.ptime_manual,state.ptime_xrange,state.ptime_yrange
                                 widget_control,event.top,/destroy
                                 return
                               end
@@ -65,11 +134,15 @@ pro gsfitview_event,event
                     case size(event.maps,/tname) of
                       'STRUCT': begin
                                   maps=event.maps
+                                  state.datafile=''
                                   goto,opencube
                                 end
                       'STRING': begin
                                  file=event.maps
-                                 if file_exist(file) then goto,openfile
+                                 if file_exist(file) then begin
+                                   state.datafile=file
+                                   goto,openfile
+                                 endif
                                  end 
                       else:
                      endcase                    
@@ -92,12 +165,26 @@ pro gsfitview_event,event
           0: begin
               ;MouseDown
               cursor,x,y,/nowait,/data
+              rawx=x
+              rawy=y
               mindx=min(abs(xpix-x),imin)
               x=xpix[imin]
               mindy=min(abs(ypix-y),jmin)
               y=ypix[jmin]
                 case event.press of
-                 1:begin                 
+                 1:begin
+                    if state.profile_mode eq 3 then begin
+                      if state.line_nclicks eq 0 then begin
+                        state.line_x=[rawx,rawx]
+                        state.line_y=[rawy,rawy]
+                        state.line_nclicks=1
+                      endif else begin
+                        state.line_x[1]=rawx
+                        state.line_y[1]=rawy
+                        state.line_nclicks=2
+                      endelse
+                      draw=1
+                    endif
                     device,set_graphics_function=6
                     state.ppd_dev_xrange=[event.x,event.x]
                     state.ppd_dev_yrange=[event.y,event.y]
@@ -254,6 +341,13 @@ pro gsfitview_event,event
    state.wHist.check:begin
                       gsfitview_display_statistics,state
                      end
+   state.wProfileMode:begin
+                        if event.select then begin
+                          state.profile_mode=event.value
+                          if state.profile_mode ne 3 then state.line_nclicks=0
+                          draw=1
+                        endif
+                      end
    state.wHistView:begin
                      if event.select then  gsfitview_display_statistics,state
                    end     
@@ -305,18 +399,26 @@ pro gsfitview_event,event
    end 
          
    state.wparmlist:begin
+                    gsfitview_save_axes,state
+                    gsfitview_restore_axes,state
                     draw=1
                    end 
-   state.wTimeProfileOptions:draw=1
+   state.wTimeProfileOptions:begin
+                               gsfitview_save_axes,state
+                               draw=1
+                             end
    state.wCharsize:draw=1
    state.wCharthick:draw=1
-   state.wSpectralPlotOptions:draw=1
+   state.wSpectralPlotOptions:begin
+                                gsfitview_save_axes,state
+                                draw=1
+                              end
    state.wBlackOnWhite:draw=1
    state.wpalette: begin
                      tvlct,rgb_save,/get
                      widget_control,state.wpalette,get_uvalue=rgb
                      tvlct,rgb
-                     xloadct,/silent,/block
+                     gsfit_choose_colortable,rgb,current=state.ctname
                      tvlct,rgb,/get
                      tvlct,rgb_save
                      widget_control,state.wpalette,set_uvalue=rgb
@@ -326,7 +428,8 @@ pro gsfitview_event,event
                  file=dialog_pickfile(filter='*.sav',title='Select an IDL sav file containg a parmfit structure')
                  openfile:
                  default,file,''
-                 if file ne '' then begin                 
+                 if file ne '' then begin
+                   state.datafile=file                 
                    osav=obj_new('idl_savefile',file)
                    names=osav->names()
                    valid=0
@@ -439,12 +542,23 @@ pro gsfitview_event,event
                       widget_control,state.wmaplist, set_value=mapnames
                       widget_control,state.wparmlist, set_value=pnames
                       widget_control,state.wparmlist, set_uvalue=dblarr(2,n_elements(pnames))
+                      nparm=n_elements(pnames)
+                      ptr_free,state.pspec_manual,state.pspec_xrange,state.pspec_yrange,state.ptime_manual,state.ptime_xrange,state.ptime_yrange
+                      state.pspec_manual=ptr_new(bytarr(nparm))
+                      state.pspec_xrange=ptr_new(dblarr(2,nparm))
+                      state.pspec_yrange=ptr_new(dblarr(2,nparm))
+                      state.ptime_manual=ptr_new(bytarr(nparm))
+                      state.ptime_xrange=ptr_new(dblarr(2,nparm))
+                      state.ptime_yrange=ptr_new(dblarr(2,nparm))
                       state.nfreqs=nfreqs
                       state.npols=npols
                       state.ntimes=ntimes
                       state.nx=nx
                       state.ny=ny
                       state.lock=1
+                      if tag_exist(state,'datafile') then begin
+                        if state.datafile ne '' then gsfitview_set_title,state,state.datafile else gsfitview_set_title,state,''
+                      endif else gsfitview_set_title,state,''
                       if ~valid_map(refmap) then if tag_exist(*state.pmaps,'refmap') then refmap=(*state.pmaps).refmap
                       if valid_map(refmap) then begin
                         refmaps=obj_new('map')
@@ -457,9 +571,13 @@ pro gsfitview_event,event
                  endif
                 end
    state.wImportFitList: begin
-                           maps=gsfit_log2map(header=header)
+                           file=dialog_pickfile(Title='Please choose a gsfitcp log file to restore',filter=['*.log','*.sav'])
+                           if file ne '' then begin
+                           maps=gsfit_log2map(file,header=header)
+                           state.datafile=file
                            if tag_exist(header,'refmap') then refmap=header.refmap
                            goto,opencube
+                           endif
                          end
                          
    state.wSaveMaps:begin
@@ -585,8 +703,9 @@ pro gsfitview_display_statistics,state,save=save
     parm_ranges[*,pidx]=[pmin,pmax]
     widget_control,state.wparmlist,set_uvalue=parm_ranges
   endif
- range=parm_ranges[*,pidx]
- widget_control,state.wHist.range, set_value=range
+ hist_range=parm_ranges[*,pidx]
+ range=hist_range
+ widget_control,state.wHist.range, set_value=hist_range
  widget_control,state.wHist.bins, get_value=nbins
  widget_control,state.wHist.check, get_value=check
  widget_control,state.wHistView, get_value=HistView
@@ -632,10 +751,7 @@ pro gsfitview_display_statistics,state,save=save
    endif else begin
     errparm=parm*0+1
    endelse
-   widget_control,state.wTimeProfileOptions,get_value=objTimePlotOptions
-   objTimePlotOptions->GetProperty,yrange=pyrange
-   ;good=where((parm gt 0) and (finite(parm) eq 1),count ) 
-   good=where((parm ge range[0]) and (parm le range[1]) and (finite(parm) eq 1),count )
+   good=where((parm ge hist_range[0]) and (parm le hist_range[1]) and (finite(parm) eq 1),count )
    if count gt 0 then begin
     parm=parm[good]
     errparm=errparm[good]
@@ -659,8 +775,9 @@ pro gsfitview_display_statistics,state,save=save
     med_sum_err[i]= med_err[i]*count
     
  
-    if logbins then h[*,i]=histogram(alog10(parm),min=alog10(range[0]),max=alog10(range[1]),nbins=nbins,loc=loc) $
-    else h[*,i]=histogram(parm,min=range[0],max=range[1],nbins=nbins,loc=loc)
+    if logbins then h[*,i]=histogram(alog10(parm),min=alog10(hist_range[0]),max=alog10(hist_range[1]),nbins=nbins,loc=loc) $
+    else h[*,i]=histogram(parm,min=hist_range[0],max=hist_range[1],nbins=nbins,loc=loc)
+    if n_elements(hist_vals) eq 0 then hist_vals=parm else hist_vals=[hist_vals,parm]
    end 
  endfor
  
@@ -737,15 +854,20 @@ pro gsfitview_display_statistics,state,save=save
   BlackOnWhite=BlackOnWhite[0]
   if BlackOnWhite then gx_rgb_white2black
   widget_control,state.wTimeProfileOptions,get_value=objTimePlotOptions
-  objTimePlotOptions->GetProperty,range=range,xrange=pxrange,yrange=pyrange,xlog=xlog,ylog=ylog
+  objTimePlotOptions->GetProperty,range=plot_range,xrange=pxrange,yrange=pyrange,xlog=xlog,ylog=ylog
+  txrange=gsfitview_anytim_xrange(pxrange,time)
+  if keyword_set(colapse) then begin
+    hist_med=n_elements(hist_vals) gt 0?median(hist_vals):!values.f_nan
+  endif else hist_med=med[time_idx]
   
   if HistView eq 0 then begin
     if keyword_set(colapse) then begin
-      plot,loc,total(h,2)>1,/xsty,xtitle=xtitle,ytitle=ytitle,ylog=loghist,psym=10,xlog=logbins
+      plot,loc,total(h,2)>1,/xsty,xtitle=xtitle,ytitle=ytitle,ylog=loghist,psym=10,xlog=logbins,xrange=hist_range
+      if finite(hist_med) then oplot,[hist_med,hist_med],!y.crange,linesty=2,thick=2,color=250
     endif else begin
      spectro_plot,transpose(h),anytim(time),loc,/xsty,/ysty,ytitle=xtitle,xtitle='Time',ylog=logbins,zlog=loghist,color=255,$
         title=selection+' Histograms',charsize=charsize,charthick=charthick,nticks=3, $
-        xrange=n_elements(pxrange) gt 0?anytim(time[pxrange]):minmax(anytim(time)),ymargin=[6,6]
+        xrange=txrange,yrange=hist_range,ymargin=[6,6]
       plot_map_colorbar,minmax(h),log=loghist,charsize=charsize,cb_title='Counts'
       if over2d then begin
         colo=250
@@ -757,7 +879,7 @@ pro gsfitview_display_statistics,state,save=save
     endelse
    endif else begin
       utplot,time,lc,thick=1,psym=2,/xsty,charsize=charsize,charthick=charthick,ylog=loghist,ytitle=xtitle,title=title,$
-        yrange=range, nticks=3, xrange=n_elements(pxrange) gt 0?anytim(time[pxrange]):minmax(anytim(time))
+        yrange=hist_range, nticks=3, xrange=gsfitview_utplot_xrange(txrange)
       uterrplot,time,lc-errlc,lc+errlc,thick=1
       outplot,time[[time_idx,time_idx]],loghist?10^!y.crange:!y.crange,linesty=2,color=250,thick=3
   endelse
@@ -767,7 +889,7 @@ pro gsfitview_display_statistics,state,save=save
    file=dialog_pickfile(file='gsfitview_'+parm_name+'_hist.sav',DEFAULT_EXTENSION='sav',$
      filter='*.sav',title='Please choose a filename to save histogram data',/write )
    if file ne ''  then begin
-    data_range=range
+    data_range=hist_range
     parmap=((*state.pmaps).(parm_index))
     xroi=state.whist.xroi->ToArray()
     yroi=state.whist.yroi->ToArray()
@@ -888,6 +1010,7 @@ pro gsfitview_draw,state, draw=draw,_extra=_extra
   
   oplot,xpix[[i,i]],!y.crange,linesty=2,color=250,thick=3
   oplot,!x.crange,ypix[[j,j]],linesty=2,color=250,thick=3
+  if state.profile_mode eq 3 and state.line_nclicks ge 1 then plots,state.line_x,state.line_y,color=200,thick=3
   widget_control,state.wHist.check,get_value=check
   if ~state.wHist.xroi.IsEmpty() then begin
     plots,state.wHist.xroi.ToArray(),state.wHist.yroi.ToArray(),color=250,thick=3
@@ -921,6 +1044,7 @@ pro gsfitview_draw,state, draw=draw,_extra=_extra
   
   oplot,xpix[[i,i]],!y.crange,linesty=2,color=250,thick=3
   oplot,!x.crange,ypix[[j,j]],linesty=2,color=250,thick=3
+  if state.profile_mode eq 3 and state.line_nclicks ge 1 then plots,state.line_x,state.line_y,color=200,thick=3
   if ~state.wHist.xroi.IsEmpty() then plots,state.wHist.xroi.ToArray(),state.wHist.yroi.ToArray(),color=0,thick=6
   if ~state.wHist.xroi.IsEmpty() then plots,state.wHist.xroi.ToArray(),state.wHist.yroi.ToArray(),color=250,thick=3
   
@@ -950,8 +1074,14 @@ pro gsfitview_draw,state, draw=draw,_extra=_extra
       objSpectralPlotOptions->GetProperty,range=range,xrange=pxrange,yrange=pyrange,xlog=xlog,ylog=ylog,/xsty,/ysty
       good=where(data_spectrum[i,j,*] gt 0)>0
       if range eq 'Auto' then begin
-        pyrange=minmax(data_spectrum[i,j,good])
-        pxrange=[1,20]
+        pyrange=gsfitview_autorange(data_spectrum[i,j,good],log=ylog)
+        pxrange=gsfitview_autorange(freq,log=xlog)
+      endif else if ptr_valid(state.pspec_manual) then begin
+        pidx=widget_info(state.wparmlist,/droplist_select)
+        if (*state.pspec_manual)[pidx] then begin
+          pxrange=(*state.pspec_xrange)[*,pidx]
+          pyrange=(*state.pspec_yrange)[*,pidx]
+        endif
       end
       plot,freq,data_spectrum[i,j,*],xlog=xlog,ylog=ylog,xrange=pxrange,yrange=pyrange,psym=2,$
         xtitle='Frequency (GHz)',ytitle='Flux density [sfu/pixel]',title='Spectral Fit',ymargin=[6,6],/xsty,/ysty,charsize=charsize,charthick=charthick,thick=2,symsize=1
@@ -977,12 +1107,23 @@ pro gsfitview_draw,state, draw=draw,_extra=_extra
         erase,0 
         goto,skip_timeplot
       endif
+      if state.profile_mode eq 0 then begin
       lightcurve=((*state.pmaps).(parm_index)).data
       if errparm_index[0] gt 0 then errlightcurve=((*state.pmaps).(errparm_index)).data
       
       if range eq 'Auto' then begin
-        pyrange=minmax(lightcurve[i,j,*])>0 
-      end
+        pyrange=gsfitview_autorange(lightcurve[i,j,*],log=ylog)
+        pxrange=gsfitview_autorange(anytim(time),log=xlog)
+      endif else begin
+        pxrange=gsfitview_anytim_xrange(pxrange,time)
+        if ptr_valid(state.ptime_manual) then begin
+          pidx=widget_info(state.wparmlist,/droplist_select)
+          if (*state.ptime_manual)[pidx] then begin
+            pxrange=gsfitview_anytim_xrange((*state.ptime_xrange)[*,pidx],time)
+            pyrange=(*state.ptime_yrange)[*,pidx]
+          endif
+        endif
+      endelse
       
       lc=lightcurve[i,j,*]
       if errparm_index[0] gt 0 then errlc=errlightcurve[i,j,*]
@@ -997,7 +1138,7 @@ pro gsfitview_draw,state, draw=draw,_extra=_extra
       ENDIF
     
       utplot,time,lc,ytitle=parmap.id,psym=3,title=parmap.id+' Evolution',/xsty,/ysty,$
-      ymargin=[6,6],ylog=ylog,xlog=xlog,xrange=pxrange,yrange=pyrange,charsize=charsize,charthick=charthick,nticks=3,$
+      ymargin=[6,6],ylog=ylog,xlog=xlog,xrange=gsfitview_utplot_xrange(pxrange),yrange=pyrange,charsize=charsize,charthick=charthick,nticks=3,$
         symsize=2
       outplot,time,lc,color=BlackOnWhite?50:150,thick=3,psym=2,symsize=0.5
       if errparm_index[0] gt 0 then begin
@@ -1011,8 +1152,70 @@ pro gsfitview_draw,state, draw=draw,_extra=_extra
          outplot,minmax(time),mean+sdev[[0,0]],linesty=1
          outplot,minmax(time),mean-sdev[[0,0]],linesty=1
       endif
+      endif else begin
+        parmap=((*state.pmaps).(parm_index))[time_idx]
+        errmap=errparm_index[0] gt 0?((*state.pmaps).(errparm_index))[time_idx]:0
+        case state.profile_mode of
+          1: begin
+               xx=xpix
+               yy=reform(parmap.data[*,j])
+               ye=errparm_index[0] gt 0?reform(errmap.data[*,j]):yy*0
+               xtitle='X [arcsec]'
+               ptitle=parmap.id+' along X'
+               cursor_x=xpix[i]
+             end
+          2: begin
+               xx=ypix
+               yy=reform(parmap.data[i,*])
+               ye=errparm_index[0] gt 0?reform(errmap.data[i,*]):yy*0
+               xtitle='Y [arcsec]'
+               ptitle=parmap.id+' along Y'
+               cursor_x=ypix[j]
+             end
+          3: begin
+               if state.line_nclicks lt 2 then begin
+                 erase,0
+                 xyouts,0.5,0.5,'Click two points on a map to define the line',/normal,align=0.5
+                 goto,skip_timeplot
+               endif
+               nsamp=(state.nx>state.ny)*2
+               tt=findgen(nsamp)/(nsamp-1)
+               xs=state.line_x[0]+tt*(state.line_x[1]-state.line_x[0])
+               ys=state.line_y[0]+tt*(state.line_y[1]-state.line_y[0])
+               dx=xpix[1]-xpix[0]
+               dy=ypix[1]-ypix[0]
+               ix=(xs-xpix[0])/dx
+               iy=(ys-ypix[0])/dy
+               yy=interpolate(parmap.data,ix,iy)
+               ye=errparm_index[0] gt 0?interpolate(errmap.data,ix,iy):yy*0
+               xx=tt*sqrt((state.line_x[1]-state.line_x[0])^2+(state.line_y[1]-state.line_y[0])^2)
+               xtitle='Distance [arcsec]'
+               ptitle=parmap.id+' along line'
+               cursor_x=!values.f_nan
+             end
+          else:
+        endcase
+        if range eq 'Auto' then begin
+          pyrange=gsfitview_autorange(yy,log=ylog)
+          pxrange=gsfitview_autorange(xx,log=xlog)
+        endif else if ptr_valid(state.ptime_manual) then begin
+          pidx=widget_info(state.wparmlist,/droplist_select)
+          if (*state.ptime_manual)[pidx] then begin
+            pxrange=(*state.ptime_xrange)[*,pidx]
+            pyrange=(*state.ptime_yrange)[*,pidx]
+          endif
+        end
+        plot,xx,yy,xtitle=xtitle,ytitle=parmap.id,title=ptitle,/xsty,/ysty,ymargin=[6,6],$
+          ylog=ylog,xlog=xlog,xrange=pxrange,yrange=pyrange,charsize=charsize,charthick=charthick,psym=3,symsize=2
+        oplot,xx,yy,color=BlackOnWhite?50:150,thick=3,psym=2,symsize=0.5
+        if errparm_index[0] gt 0 then oploterr,xx,yy,ye,psym=3
+        if finite(cursor_x) then oplot,[cursor_x,cursor_x],keyword_set(ylog)?10^!y.crange:!y.crange,linesty=2,color=250,thick=3
+      endelse
       skip_timeplot: 
-      if range eq 'Auto' then objTimePlotOptions->SetProperty,xrange=keyword_set(xlog)?10^!x.crange:!x.crange, yrange=keyword_set(ylog)?10^!y.crange:!y.crange
+      if range eq 'Auto' then begin
+        if state.profile_mode eq 0 then objTimePlotOptions->SetProperty,xrange=gsfitview_autorange(anytim(time),log=xlog), yrange=keyword_set(ylog)?10^!y.crange:!y.crange $
+        else objTimePlotOptions->SetProperty,xrange=keyword_set(xlog)?10^!x.crange:!x.crange, yrange=keyword_set(ylog)?10^!y.crange:!y.crange
+      endif
     endif else erase,0 
 
   end
@@ -1121,7 +1324,6 @@ pro gsfitview2png,state
 end
 
 pro gsfitview,maps
-  loadct,39
   gsfitdir=file_dirname((ROUTINE_INFO('gsfitview',/source)).path,/mark)
   
   cd,gsfitdir,curr=cdir
@@ -1132,6 +1334,11 @@ pro gsfitview,maps
     resolve_routine,'gsfit',/no_recompile
     resolve_routine,'gsfitcp',/no_recompile
     resolve_routine,'gsfit_energy_computation',/no_recompile
+    resolve_routine,'load_pyct',/no_recompile
+    resolve_routine,'gsfit_pyct_names',/is_function,/no_recompile
+    resolve_routine,'gsfit_ct_names',/is_function,/no_recompile
+    resolve_routine,'gsfit_loadct',/no_recompile
+    resolve_routine,'gsfit_choose_colortable',/no_recompile
     cd,get_logenv('SSW')+'/packages/gx_simulator/util'
     resolve_routine,'gx_plot_label',/no_recompile
     cd,get_logenv('SSW')+'/packages/gx_simulator/support'
@@ -1163,7 +1370,7 @@ pro gsfitview,maps
   wRefmap= WIDGET_BUTTON(wToolbarBase, VALUE=gx_bitmap(filepath('surface.bmp', subdirectory=subdirectory)),$
     /bitmap,tooltip='Import Reference Map')  
   tvlct,rgb_save,/get
-  loadct,39
+  gsfit_loadct,'viridis'
   tvlct,rgb,/get
   tvlct,rgb_save
   wPalette = widget_button( wToolbarBase, $
@@ -1221,6 +1428,7 @@ pro gsfitview,maps
   wfreq=WIDGET_SLIDER(row2_freqbase,xsize=xsize-g.xsize*1.1,max=maxfreq,uvalue='FREQ',font=!defaults.font,/suppress,uname='frequency',sensitive=0)
   wtime=WIDGET_SLIDER(row2_timebase,xsize=xsize,uvalue='TIME',max=maxtime,font=!defaults.font,/suppress,uname='time',sensitive=0)
   wPNGCheck=cw_bgroup(widget_base(row2_base,xsize=xsize*hist_scale,/row,/frame),['Data','Parm', 'Spec','Time','Hist','Vert'],SET_VALUE=0,/nonexclusive,/row,font=!defaults.font)
+  wProfileMode=cw_bgroup(widget_base(state_base,/row,/frame),['Time','Along X','Along Y','Along line'],SET_VALUE=0,/exclusive,/row,font=!defaults.font)
 
 ;=======================================================================================================================    
   row3_base=widget_base(state_base,/row)
@@ -1348,6 +1556,8 @@ pro gsfitview,maps
     wxlabel:wxlabel,$
     wylabel:wylabel,$
     wPalette:wPalette,$
+    ctname:'viridis',$
+    datafile:'',$
     wRefmap:wRefmap,$
     wMouse:{Cursor:wCursor,RROI:wRROI,FROI:wFROI,PROI:wPROI},$
     wHist:{range:wHistRange,bins:wHistBins,check:wHistCheck,plot:wHistPlot,save:wHistSave,xRoi:list(),yRoi:list(),wROIOpen:wROIOpen,wROISave:wROISave},$
@@ -1365,14 +1575,25 @@ pro gsfitview,maps
     wPNGCheck:wPNGCheck, $
     wPNG:wPNG,$
     wHistView:wHistView,$
+    wProfileMode:wProfileMode,$
+    profile_mode:0,$
+    line_x:[0d0,0d0],$
+    line_y:[0d0,0d0],$
+    line_nclicks:0,$
     wPlotView:wPlotView, $
     wROISum:wROISum, $
     wBlackOnWhite:wBlackOnWhite,$
     wCharsize:wCharsize, $
-    wCharthick:wCharthick $
+    wCharthick:wCharthick, $
+    pspec_manual:ptr_new(), $
+    pspec_xrange:ptr_new(), $
+    pspec_yrange:ptr_new(), $
+    ptime_manual:ptr_new(), $
+    ptime_xrange:ptr_new(), $
+    ptime_yrange:ptr_new() $
     }
   widget_control,state_base,set_uvalue=state  
   XMANAGER, 'gsfitview', main_base ,/no_block
-  if n_elements(maps) gt 0 then widget_control,main_base,send_event={id:0l,top:0l,handler:0l,maps:maps}
+  if n_elements(maps) gt 0 then widget_control,main_base,send_event={id:main_base,top:main_base,handler:0l,maps:maps}
   gsfitview_draw,state
 end
