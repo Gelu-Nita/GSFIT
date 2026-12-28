@@ -6,7 +6,7 @@
 ; CATEGORY:
 ;   GSFIT
 ; CALLING SEQUENCE:
-;   gsfitcp [, cp_input] [, nbridges] [, /start, /status, out=out, /quiet, /abort, /flush, /exit]
+;   gsfitcp [, cp_input] [, nbridges] [, /start, /status, out=out, /quiet, /abort, /flush, /exit, nmax=nmax]
 ; INPUTS:
 ;   CP_INPUT: path of a saved GSFIT task structure, or the task structure itself. A scalar number is taken as NBRIDGES.
 ; OPTIONAL (KEYWORD) INPUT PARAMETERS:
@@ -18,6 +18,7 @@
 ;   /FLUSH: delete pending tasks.
 ;   /ABORT: abort active tasks and flush the queue.
 ;   /EXIT: abort, flush, close the log, and release the bridges.
+;   NMAX: maximum number of pixels sent to one fitting task. The default is 400.
 ; OUTPUTS:
 ;   None. Completed pixels are appended to the log given by OUT.
 ; ROUTINES CALLED:
@@ -38,31 +39,32 @@
 ;   2-Jan-2023 GN: Updated gsfitcp.
 ;   21-Dec-2023 GN: Updated RMS scaling.
 ;   28-Feb-2025 GN: Updated the EOVSA map-reading routine.
+;   28-Dec-2026 GN: Cap the number of pixels sent to one fitting task.
 ;-
 
 
 function gsfitcp_get_bridges
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   return,bridges
 end
 
 function gsfitcp_get_tasklist
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   return,tasklist
 end
 
 function gsfitcp_get_maps
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   return,maps
 end
 
 function gsfitcp_get_cpinput
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   return,cpinput
 end
 
 function gsfitcp_where,pending=pending,completed=completed,aborted=aborted,active=active,count
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   if ~obj_valid(tasklist) then begin
     count=0
     return,-1
@@ -98,7 +100,7 @@ end
 
 
 pro gsfitcp_set_bridges, nbridges,new=new,force=force
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
     if n_elements(nbridges) eq 0 then nbridges=1 else nbridges=nbridges>1
     if (nbridges gt !CPU.HW_NCPU ) and (~keyword_set(force)) then begin
       message, string(!CPU.HW_NCPU, nbridges,format="('The number of bridges is limited to the ',g0, ' available CPUs! Use IDL> gsfitcp,nbridges,/force if you are sure you really want to create ',g0,' bridges!')"),/info
@@ -164,12 +166,12 @@ pro gsfitcp_set_bridges, nbridges,new=new,force=force
   end
   
 pro gsfitcp_set_maps, datafile
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   maps=eovsa_maps2gsfit(datafile,/sfu)
 end
 
 pro gsfitcp_add_task, task, remove_existent=remove_existent
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
      if n_elements(tasklist) eq 0 then tasklist=list()
      if keyword_set(remove_existent) then tasklist->Remove,/all
      count=bridges->Count()
@@ -186,9 +188,18 @@ pro gsfitcp_add_task, task, remove_existent=remove_existent
        lidx[k]->add,idx[i]
        k=k eq count-1?0:k+1
      endfor
+     if n_elements(nmax) eq 0 then nmax=400L
+     nmax=long(nmax)>1
      for i=0,task.nt-1,task.dt do begin
        for j=0,count-1 do begin
-         if ~lidx[j].IsEmpty() then   tasklist->add,{id:tasklist.count(),idx:reform(lidx[j]->ToArray()),t:task.t0+i,fmin:task.fmin,fmax:task.fmax,status:'pending',bridge:0l,duration:0d}
+         if ~lidx[j].IsEmpty() then begin
+           pix=reform(lidx[j]->ToArray())
+           npix=n_elements(pix)
+           for k=0L,npix-1,nmax do begin
+             k1=((k+nmax-1)<(npix-1))
+             tasklist->add,{id:tasklist.count(),idx:reform(pix[k:k1]),t:task.t0+i,fmin:task.fmin,fmax:task.fmax,status:'pending',bridge:0l,duration:0d}
+           endfor
+         endif
        endfor
      endfor
      obj_destroy,lidx
@@ -197,7 +208,7 @@ pro gsfitcp_add_task, task, remove_existent=remove_existent
 end
 
 pro gsfitcp_flush_queue
- common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+ common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
  if n_elements(tasklist) eq 0 then tasklist=list()
  tasklist->Remove,/all
  pending=gsfitcp_where(/pending,count)
@@ -205,13 +216,13 @@ pro gsfitcp_flush_queue
 end
 
 pro gsfitcp_close_bridges
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
    if obj_valid(bridges) then obj_destroy,bridges
 end
 
 
 pro gsfitcp_sendfittask,bridge,task
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   if size(maps,/tname) ne 'STRUCT' then return
   freqs=reform(maps[*,0,0].freq)
   times=reform(maps[0,0,*].time)
@@ -282,7 +293,7 @@ pro gsfitcp_sendfittask,bridge,task
 end
 
 pro gsfitcp_start
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   if tasklist.IsEmpty() then begin
     message,'No tasks in queue, nothing to be done!',/info
     return
@@ -319,7 +330,7 @@ pro gsfitcp_start
 end
 
 pro gsfitcp_readframe, bridge,task
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   spec_in=bridge->GetVar('spec_in')
   spec_out=bridge->GetVar('spec_out')
   aparms=bridge->GetVar('aparms')
@@ -373,7 +384,7 @@ end
 
 
 pro gsfitcp_status,quiet=quiet,nobridges=nobridges
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
     active=0
     if ~obj_valid(bridges) then begin
       if ~keyword_set(quiet) then message, 'No bridges alive, use IDL>gsfitcp,nbridges to create at least one.',/info
@@ -423,7 +434,7 @@ pro gsfitcp_status,quiet=quiet,nobridges=nobridges
 end
 
 pro gsfitcp_callback,status,error,bridge,userdata
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   bridge_id=bridge->GetVar('id')
   task_id=bridge->GetVar('task_id')
   start_time=bridge->GetVar('start_time')
@@ -465,7 +476,7 @@ pro gsfitcp_callback,status,error,bridge,userdata
 end
 
 pro gsfitcp_abort
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
   allbridges=bridges->Get(/all,count=count)
   for i=0,count-1 do begin
     code=allbridges[i]->Status(error=error)
@@ -486,8 +497,10 @@ pro gsfitcp_abort
 end
 
 
-pro gsfitcp,cp_input,nbridges,start=start,status=status,out=out,quiet=quiet,abort=abort,flush=flush,exit=exit,_extra=_extra
-  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet
+pro gsfitcp,cp_input,nbridges,start=start,status=status,out=out,quiet=quiet,abort=abort,flush=flush,exit=exit,nmax=nmax_in,_extra=_extra
+  common cpblock, lun, bridges, tasklist, maps, cpinput, cp_start_time, cplog, cpquiet, nmax
+  if n_elements(nmax_in) gt 0 then nmax=long(nmax_in)>1
+  if n_elements(nmax) eq 0 then nmax=400L
   if n_elements(quiet) gt 0 then begin
     cpquiet=keyword_set(quiet)
     case cpquiet of
@@ -523,6 +536,7 @@ pro gsfitcp,cp_input,nbridges,start=start,status=status,out=out,quiet=quiet,abor
     print,'% IDL-> gsfitcp, taskfilename; to provide a path to a stored GSFIT task structure
     print,'% IDL-> gsfitcp, taskstructure; to provide an already restored GSFIT task structure
     print,'% IDL-> gsfitcp, nthreads; to set,increase, or decrease the number of ashyncronious threads to be used
+    print,'% IDL-> gsfitcp, nmax=nmax; to set the maximum number of pixels sent to one fitting task. The default is 400
     print,'% IDL-> gsfitcp, out=out; to change the default "gsfitcp.log" path for run-time logging of the results.
     print,'% IDL-> gsfitcp, /status; to report the status of the application
     print,'% IDL-> gsfitcp, /quiet; to inhibit automatic printing of progress report messages at run-time

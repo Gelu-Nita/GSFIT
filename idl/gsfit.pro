@@ -62,7 +62,45 @@
 ;   15-Dec-2025 GN: Updated GS_FIT_1D and the fast-code selection routines.
 ;   19-Dec-2025 GN: Updated fast-code and fitting-library selection.
 ;   22-Oct-2026 GN: Resolve gsfit_freqpoltime at startup.
+;   28-Dec-2026 GN: Cap the number of pixels sent to one fitting task, allow refit of unfitted pixels, add auto-range margins, and switch the default color table to viridis.
 ;-
+
+function gsfit_nmax,state
+  nmax=400L
+  if tag_exist(state,'wnmax') then begin
+    widget_control,state.wnmax,get_value=nmax
+  endif else if tag_exist(state,'nmax') then nmax=state.nmax
+  return,long(nmax)>1
+end
+
+pro gsfit_add_chunked_task,state,idx,t,fmin,fmax,nmax=nmax
+  if n_elements(idx) eq 0 then return
+  default,nmax,gsfit_nmax(state)
+  nmax=long(nmax)>1
+  npix=n_elements(idx)
+  for k=0L,npix-1,nmax do begin
+    k1=((k+nmax-1)<(npix-1))
+    state.fittasks->add,{id:state.fittasks.count(),idx:reform(idx[k:k1]),t:t,fmin:fmin,fmax:fmax,status:'pending'}
+  endfor
+end
+
+function gsfit_autorange,values,log=log,margin=margin
+  default,margin,0.05
+  v=values[where(finite(values),count)]
+  if count eq 0 then return,keyword_set(log)?[1d-3,1d0]:[0d0,1d0]
+  if keyword_set(log) then begin
+    v=v[where(v gt 0,count)]
+    if count eq 0 then return,[1d-3,1d0]
+    r=minmax(alog10(v))
+    d=(r[1]-r[0])*margin
+    if d eq 0 then d=margin
+    return,10^(r+[-d,d])
+  endif
+  r=minmax(v)
+  d=(r[1]-r[0])*margin
+  if d eq 0 then d=(abs(r[0])*margin)>1d-6
+  return,r+[-d,d]
+end
 
 pro gsfit_fit2guess,state
   widget_control,state.wfitpix ,get_value=fit_idx
@@ -424,7 +462,9 @@ pro gsfit_draw,state,draw
     widget_control,state.wspectrum.totalflux,set_value=total_flux
     
     widget_control,state.wspectrum.fixed,get_value=fixed
-    if fixed[0] then widget_control,state.wspectrum.range,get_value=yrange
+    xrange=gsfit_autorange(freq,/log)
+    if fixed[0] then widget_control,state.wspectrum.range,get_value=yrange $
+    else yrange=gsfit_autorange(spectrum,/log)
     widget_control,state.wfastcode_overplot,get_value=fastcode_over
     legend=[]      
     if total_flux gt 0 then begin 
@@ -526,12 +566,17 @@ pro gsfit_draw,state,draw
  end 
 end
 
+function gsfit_unfitted_idx,fits,nfits,nx,ny,t,mask
+  fitted=bytarr(nx,ny)
+  if nfits gt 0 then begin
+    ft=where(fits.t eq t,c)
+    if c gt 0 then fitted[fits[ft].x,fits[ft].y]=1
+  endif
+  return,where(mask eq 1 and fitted eq 0, count)
+end
+
 pro gsfit_refit,state,start=start
  nfits=state.fit.count()
- if nfits eq 0 then begin
-  answ=dialog_message('No solutions computed yet, nothing to be done!',/info)
-  return
- endif
  if ptr_valid(state.pmaps) then begin
    sz=size((*state.pmaps).data)
    nx=sz[1]
@@ -552,7 +597,7 @@ pro gsfit_refit,state,start=start
  widget_control,state.wtime,get_value=t
  t0=state.header.time[t]+string(t,format="(' [',I0,']')")
  freq=state.header.freq
- fits=state.fit.ToArray()
+ fits=nfits gt 0?state.fit.ToArray():0
  flabels=string(freq[0],format="(f5.2,' GHz')")
  for i=1,n_elements(freq)-1 do begin
    flabels=flabels+'|'+string(freq[i],format="(f5.2,' GHz')")
@@ -561,27 +606,45 @@ pro gsfit_refit,state,start=start
  for i=1,nt-1 do begin
    tlabels=tlabels+'|'+state.header.time[i]+string(i,format="(' [',I0,']')")
  endfor
- chisqr=fits.chisqr
- good=where(chisqr gt 0,count)
- if count gt 0 then chisqr=chisqr[good]
- fit_info=strcompress(string([nfits,minmax(chisqr)],format="(i10,' computed solutions with CHISQ ranging from ',g0,' to ',g0)"))
+ if nfits gt 0 then begin
+   chisqr=fits.chisqr
+   good=where(chisqr gt 0,count)
+   if count gt 0 then chisqr=chisqr[good]
+   fit_info=strcompress(string([nfits,minmax(chisqr)],format="(i10,' computed solutions with CHISQ ranging from ',g0,' to ',g0)"))
+   chisqr_default=median(chisqr)
+ endif else begin
+   chisqr=0
+   fit_info='No computed solutions yet'
+   chisqr_default=0
+ endelse
+ roi_mask=bytarr(nx,ny)
  if state.xroi.Count() gt 1 then begin
    xroi=state.xroi.ToArray()
    yroi=state.yroi.ToArray()
    widget_control,state.wx,get_uvalue=xpix
    widget_control,state.wy,get_uvalue=ypix
    idx=polyfillv(floor((xroi-xpix[0])/(xpix[1]-xpix[0])),floor((yroi-ypix[0])/(ypix[1]-ypix[0])),nx,ny)
+   if n_elements(idx) gt 0 then roi_mask[idx]=1
    ij=array_indices([nx,ny],idx,/dim)
-   match=bytarr(n_elements(fits))
-   for k=0, n_elements(fits)-1 do begin
-     idx=where(fits[k].x eq ij[0,*] and fits[k].y eq ij[1,*],c)
-     if c gt 0 then match[k]=1
-   endfor
-   roi_idx=where(match eq 1, roi_count)
-   if roi_count gt 0 then inroi=fits[roi_idx] else inroi=[]
+   roi_count=0
+   inroi=[]
+   if nfits gt 0 then begin
+     match=bytarr(n_elements(fits))
+     for k=0, n_elements(fits)-1 do begin
+       idx=where(fits[k].x eq ij[0,*] and fits[k].y eq ij[1,*],c)
+       if c gt 0 then match[k]=1
+     endfor
+     roi_idx=where(match eq 1, roi_count)
+     if roi_count gt 0 then inroi=fits[roi_idx]
+   endif
    roi_info=strcompress(string(roi_count,nt, format="(i10,' computed solutions inside the selected ROI and ',i0, ' time frames')"))
-   minfreq=min(inroi.fmin)
-   maxfreq=max(inroi.fmax)
+   if roi_count gt 0 then begin
+     minfreq=min(inroi.fmin)
+     maxfreq=max(inroi.fmax)
+   endif else begin
+     minfreq=widget_info(state.wMinFreq,/droplist_select)
+     maxfreq=widget_info(state.wMaxFreq,/droplist_select)
+   endelse
  endif else begin
    roi_info='No ROI selected'
    roi_count=0
@@ -601,8 +664,8 @@ pro gsfit_refit,state,start=start
                    '1, BASE,, Row, FRAME', $
                    '2, LABEL,'+roi_info+', CENTER',$
                    '1, BASE,, Row, FRAME', $
-                   '0, FLOAT, '+string(median(chisqr),format="(g0)")+', LABEL_LEFT=Redo fits for CHISQR above, WIDTH=6, TAG=chisqr',$
-                   '2, INTEGER, 100,Label_LEFT=Maximum number of pixels per task, WIDTH=6, TAG=nmax',$ 
+                   '0, FLOAT, '+string(chisqr_default,format="(g0)")+', LABEL_LEFT=Redo fits for CHISQR above, WIDTH=6, TAG=chisqr',$
+                   '2, INTEGER, '+string(gsfit_nmax(state),format="(i0)")+',Label_LEFT=Maximum number of pixels per task, WIDTH=6, TAG=nmax',$
                    '1, BASE,, Row, FRAME', $
                    '0, Droplist,'+tlabels +',LABEL_LEFT= Min time range:,set_value='+string(0)+', TAG=tmin',$
                    '2, Droplist,'+tlabels +', LABEL_LEFT= Max time range:, set_value='+string(nt-1)+',TAG=tmax',$
@@ -610,7 +673,9 @@ pro gsfit_refit,state,start=start
                    '0, Droplist,'+flabels +',LABEL_LEFT= Min freq. range:,set_value='+string(minfreq)+', TAG=fmin',$
                    '2, Droplist,'+flabels +', LABEL_LEFT= Max freq. range:, set_value='+string(maxfreq)+',TAG=fmax',$
                    '1, BASE,, Row, FRAME', $
-                   '2, BUTTON, Recompute solution for selected pixel|Recompute solutions inside the selected ROI and time range|Recompute all solutions in the selected time range, Exclusive, Column,SET_VALUE='+(roi_count gt 0?'1':'0')+',LABEL_LEFT='', TAG=redo', $
+                   '2, BUTTON, Recompute solution for selected pixel|Recompute solutions inside the selected ROI and time range|Recompute all solutions in the selected time range, Exclusive, Column,SET_VALUE='+(roi_count gt 0 or state.xroi.Count() gt 1?'1':'0')+',LABEL_LEFT='', TAG=redo', $
+                   '1, BASE,, ROW,Frame', $
+                   '2, BUTTON, Also fit pixels with no solution, LABEL_LEFT=, SET_VALUE='+string(nfits eq 0)+', TAG=unfitted',$
                    '1, BASE,, ROW,Frame', $
                    '2, BUTTON, Replace solution anyway|Replace solution only if new CHISQR is smaller,Exclusive,SET_VALUE='+string(state.replace_if_better)+',LABEL_LEFT='', TAG=replace', $
                    '1, BASE,, ROW,Frame', $
@@ -621,48 +686,62 @@ pro gsfit_refit,state,start=start
   a = CW_FORM(desc, /COLUMN,title='CHISQR Threshold Refit Selection')
   if a.ok then begin
     state.replace_if_better=a.replace
+    queued=0
+    tmin=min([a.tmin,a.tmax],max=tmax)
     if a.redo eq 0 then begin
       img=bytarr(nx,ny)
       img[x,y]=1
       task_idx=where(img eq 1)
-      state.fittasks->add,{id:state.fittasks.count(),idx:reform(task_idx),t:t,fmin:a.fmin,fmax:a.fmax,status:'pending'}
-      gsfit_update_queue,state
-      if a.start eq 1 then widget_control,state.wStart,send_event={id:0l,top:0l,handler:0l,select:1},/set_button 
+      gsfit_add_chunked_task,state,reform(task_idx),t,a.fmin,a.fmax,nmax=a.nmax
+      queued=1
     endif else begin
       if a.redo eq 1 then begin
-        if roi_count eq 0 then begin
-          msg=state.xroi.Count() eq 0? 'No ROI Selected, nothing to be done1':'No solution inside the selected ROI and time range, nothing to be done!'
-          answ=dialog_message(msg,/info)
+        if state.xroi.Count() le 1 then begin
+          answ=dialog_message('No ROI Selected, nothing to be done!',/info)
           return
         endif
-        fits=inroi
-      endif 
-      good=where(fits.chisqr ge a.chisqr,count)
-      if count gt 0 then begin
-        fits=fits[good]
-        tmin=min([a.tmin,a.tmax],max=tmax)
-        hist=histogram([fits.t],loc=loc,reverse=R,min=tmin,max=tmax)
-        for i=0,n_elements(loc)-1 do begin
-         if R[i] ne R[i+1] then begin
-          idx=[R[R[I] : R[i+1]-1]]
-          repeat begin
-              IF n_elements(idx) GT a.nmax THEN BEGIN
-                  task_idx = idx[0:a.nmax-1] 
-                  idx = idx[a.nmax:*] 
-              ENDIF ELSE BEGIN
-                  task_idx = idx 
-                  idx = [] 
-              ENDELSE
-              img=bytarr(nx,ny)
-              img[fits[task_idx].x,fits[task_idx].y]=1
-              state.fittasks->add,{id:state.fittasks.count(),idx:reform(where(img eq 1)),t:loc[i],fmin:a.fmin,fmax:a.fmax,status:'pending'}
-          endrep until n_elements(idx) eq 0
-         endif
-        end
-        gsfit_update_queue,state 
-        if a.start eq 1 then widget_control,state.wStart,send_event={id:0l,top:0l,handler:0l,select:1},/set_button
-      endif else answ=dialog_message('No solution above selected CHISQR threshold, nothing to be done!',/info)
-   endelse 
+        if roi_count eq 0 and ~a.unfitted then begin
+          answ=dialog_message('No solution inside the selected ROI and time range, nothing to be done!',/info)
+          return
+        endif
+        workfits=roi_count gt 0?inroi:0
+        mask=roi_mask
+      endif else begin
+        workfits=fits
+        mask=bytarr(nx,ny)+1b
+      endelse
+      have_fits=(a.redo eq 2)?(nfits gt 0):(roi_count gt 0)
+      if have_fits then begin
+        good=where(workfits.chisqr ge a.chisqr,count)
+        if count gt 0 then begin
+          workfits=workfits[good]
+          hist=histogram([workfits.t],loc=loc,reverse=R,min=tmin,max=tmax)
+          for i=0,n_elements(loc)-1 do begin
+           if R[i] ne R[i+1] then begin
+            idx=[R[R[I] : R[i+1]-1]]
+            img=bytarr(nx,ny)
+            img[workfits[idx].x,workfits[idx].y]=1
+            gsfit_add_chunked_task,state,reform(where(img eq 1)),loc[i],a.fmin,a.fmax,nmax=a.nmax
+            queued=1
+           endif
+          end
+        endif
+      endif
+      if a.unfitted then begin
+        for tt=tmin,tmax do begin
+          uidx=gsfit_unfitted_idx(fits,nfits,nx,ny,tt,mask)
+          if n_elements(uidx) gt 0 and uidx[0] ge 0 then begin
+            gsfit_add_chunked_task,state,reform(uidx),tt,a.fmin,a.fmax,nmax=a.nmax
+            queued=1
+          endif
+        endfor
+      endif
+      if ~queued then answ=dialog_message('No solution above selected CHISQR threshold and no unfitted pixels selected, nothing to be done!',/info)
+    endelse
+    if queued then begin
+      gsfit_update_queue,state
+      if a.start eq 1 then widget_control,state.wStart,send_event={id:0l,top:0l,handler:0l,select:1},/set_button
+    endif
   endif
 end
 
@@ -684,9 +763,10 @@ pro gsfit_schedule,state,task,start=start
     lidx[k]->add,idx[i]
     k=k eq count-1?0:k+1
   endfor
+  nmax=gsfit_nmax(state)
   for i=0,task.nt-1,task.dt do begin
     for j=0,count-1 do begin
-      if ~lidx[j].IsEmpty() then   state.fittasks->add,{id:state.fittasks.count(),idx:reform(lidx[j]->ToArray()),t:task.t0+i,fmin:task.fmin,fmax:task.fmax,status:'pending'}
+      if ~lidx[j].IsEmpty() then gsfit_add_chunked_task,state,reform(lidx[j]->ToArray()),task.t0+i,task.fmin,task.fmax,nmax=nmax
     endfor
   endfor
   gsfit_update_queue,state
@@ -1191,7 +1271,7 @@ pro gsfit_event,event
                      tvlct,rgb0,/get
                      widget_control,event.id,get_uvalue=rgb
                      tvlct,rgb
-                     xloadct,/silent,/block
+                     gsfit_choose_colortable,rgb,current=state.ctname
                      tvlct,rgb,/get
                      widget_control,event.id,set_uvalue=rgb
                      tvlct,rgb0
@@ -1742,6 +1822,11 @@ pro gsfit_event,event
                                                          
                            end                                                                                                                                           
    state.wStart:if event.select then gsfit_start,state   
+   state.wnmax: begin
+                  widget_control,event.id,get_value=nmax
+                  state.nmax=long(nmax)>1
+                  widget_control,state.wnmax,set_value=state.nmax
+                end
    state.wBridges: begin
                     widget_control,event.id,get_value=nbridges
                     if (state.bridges->Count() eq nbridges) then begin
@@ -1860,6 +1945,11 @@ pro gsfit,nthreads
     resolve_routine,'gsfitview',/no_recompile
     resolve_routine,'gsfitcp',/no_recompile
     resolve_routine,'gsfit_energy_computation',/no_recompile
+    resolve_routine,'load_pyct',/no_recompile
+    resolve_routine,'gsfit_pyct_names',/is_function,/no_recompile
+    resolve_routine,'gsfit_ct_names',/is_function,/no_recompile
+    resolve_routine,'gsfit_loadct',/no_recompile
+    resolve_routine,'gsfit_choose_colortable',/no_recompile
     cd,get_logenv('SSW')+'/packages/gx_simulator/util'
     resolve_routine,'gx_plot_label',/no_recompile
     cd,get_logenv('SSW')+'/packages/gx_simulator/support'
@@ -1888,7 +1978,7 @@ pro gsfit,nthreads
     /bitmap,tooltip='Upload EOVSA Map Cube')
   
   tvlct,rgb0,/get
-  loadct,39,/silent
+  gsfit_loadct,'viridis'
   tvlct,rgb,/get
   tvlct,rgb0
    
@@ -2042,6 +2132,7 @@ pro gsfit,nthreads
   if n_elements(nthreads) eq 0 then nthreads=1 else nthreads=nthreads>1
   bridges=obj_new('IDL_Container')
   wBridges= cw_objfield(wToolbarBase,min=1,max=!CPU.HW_NCPU,value=1,label='Number of parallel threads:',xtextsize=3,inc=1,type=1l)
+  wNmax= cw_objfield(wToolbarBase,min=1,max=10000,value=400,label='Max pixels per task:',xtextsize=4,inc=1,type=1l)
   for i=0,nthreads-1 do begin
     message,strcompress(string(i+1,format="('Initializing bridge #',i3)")),/info
     bridge=obj_new('IDL_Bridge',userdata=main_base,callback='gsfit_callback',out=GETENV('IDL_TMPDIR')+GETENV('USER')+strcompress('gsfit_bridge'+string(i)+'.log',/rem))  
@@ -2055,6 +2146,8 @@ pro gsfit,nthreads
   state=$
     {main_base:main_base,$
     wBridges:wBridges,$
+    wnmax:wNmax,$
+    nmax:400L,$
     datafile:'',$
     nfreq:nfreq,$
     ntimes:ntimes,$
@@ -2083,6 +2176,7 @@ pro gsfit,nthreads
     wxlabel:wxlabel,$
     wylabel:wylabel,$
     wPalette:wPalette,$
+    ctname:'viridis',$
     fit:list(),$
     wfitpix:wfitpix,$
     whelp:whelp,$
